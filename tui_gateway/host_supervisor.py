@@ -238,11 +238,38 @@ class HostSupervisor:
         self.start()
         request_id = str(frame.get("request_id") or uuid.uuid4().hex)
         sid = str(frame.get("sid") or "")
+        turn_id = str(frame.get("turn_id") or request_id)
         payload = {**frame, "type": "turn.start", "request_id": request_id}
+        try:
+            from hermes_cli.observability.dashboard_phase_samples import enabled as _phase_on
+            sample = _phase_on()
+        except Exception:  # health: allow BLE001 -- phase opt-in probe must never block admission
+            sample = False
+        t0 = time.perf_counter() if sample else 0.0
+        if sample:
+            # Wall clock for child pipe_read correlation (never prompts/secrets).
+            payload["admit_wall_ns"] = time.time_ns()
         with self._lock:
             self._pending_turns[request_id] = (sid, on_complete)
+        enqueue_ms = (time.perf_counter() - t0) * 1000.0 if sample else 0.0
         try:
+            write_t0 = time.perf_counter() if sample else 0.0
             self._send_frame(payload)
+            if sample:
+                write_ms = (time.perf_counter() - write_t0) * 1000.0
+                try:
+                    from hermes_cli.observability.dashboard_phase_samples import append_phase
+
+                    append_phase(
+                        kind="admission", phase="enqueue_pending", duration_ms=enqueue_ms,
+                        session_id=sid, request_id=request_id, turn_id=turn_id,
+                        detail="pending_turns_registered")
+                    append_phase(
+                        kind="admission", phase="pipe_write", duration_ms=write_ms,
+                        session_id=sid, request_id=request_id, turn_id=turn_id,
+                        detail="stdin_jsonl_flush")
+                except Exception:
+                    logger.debug("dashboard admission phase sample not recorded", exc_info=True)
         except Exception as exc:
             with self._lock:
                 self._pending_turns.pop(request_id, None)
@@ -404,13 +431,14 @@ class HostSupervisor:
     def _drain_stdout(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
         for raw in proc.stdout:
+            parent_read_wall_ns = time.time_ns()
             try:
                 frame = json.loads(raw)
             except json.JSONDecodeError:
                 logger.warning("compute host emitted invalid json: %r", raw[:200])
                 continue
             if isinstance(frame, dict):
-                self._handle_host_frame(frame)
+                self._handle_host_frame(frame, parent_read_wall_ns=parent_read_wall_ns)
 
     def _drain_stderr(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stderr is not None
@@ -419,7 +447,7 @@ class HostSupervisor:
                 self._stderr_tail = (self._stderr_tail + [text])[-80:]
                 logger.warning("compute host stderr: %s", text)
 
-    def _handle_host_frame(self, frame: dict[str, Any]) -> None:
+    def _handle_host_frame(self, frame: dict[str, Any], *, parent_read_wall_ns: int | None = None) -> None:
         ftype = str(frame.get("type") or "")
         request_id = str(frame.get("request_id") or "")
         if ftype in _CONTROL_REPLY_TYPES or (ftype == "error" and request_id):
@@ -431,13 +459,54 @@ class HostSupervisor:
             self._last_progress_counter = int(frame.get("progress_counter") or self._last_progress_counter)
             logger.debug("compute host heartbeat: %s", frame)
         elif ftype == "rpc":
-            if isinstance(frame.get("message"), dict):
-                self.rpc_sink(frame["message"])
+            message = frame.get("message")
+            if isinstance(message, dict):
+                self._relay_rpc_with_phases(frame, message, parent_read_wall_ns=parent_read_wall_ns)
         elif ftype in ("turn.end", "turn.error"):
             with self._lock:
                 pending = self._pending_turns.pop(request_id, None)
             if pending is not None and pending[1] is not None:
                 _call_logged(pending[1], frame, "compute host turn completion callback failed")
+
+    def _relay_rpc_with_phases(
+        self, frame: dict[str, Any], message: dict[str, Any], *, parent_read_wall_ns: int | None,
+    ) -> None:
+        """Deliver one host RPC to the sink and optionally record child→parent→ws phase hops."""
+        try:
+            from hermes_cli.observability.dashboard_phase_samples import enabled as _phase_on
+            sample = _phase_on()
+        except Exception:  # health: allow BLE001 -- phase opt-in probe must never block RPC relay
+            sample = False
+        if not sample:
+            self.rpc_sink(message)
+            return
+        read_ns = parent_read_wall_ns if parent_read_wall_ns is not None else time.time_ns()
+        self.rpc_sink(message)
+        publish_ns = time.time_ns()
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        event_type = str(params.get("type") or message.get("method") or "")
+        # Sample only the TTFR gate frames — every delta would serialize CSV I/O on the drain thread.
+        if event_type not in {"message.start", "message.delta"}:
+            return
+        payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
+        if event_type == "message.delta" and not (payload.get("text") or payload.get("delta")):
+            return
+        try:
+            from hermes_cli.observability.dashboard_phase_samples import record_rpc_hop
+
+            emit_raw = frame.get("emit_wall_ns")
+            emit_ns = int(emit_raw) if emit_raw is not None else None
+            record_rpc_hop(
+                session_id=str(params.get("session_id") or frame.get("sid") or ""),
+                event_type=event_type,
+                emit_wall_ns=emit_ns,
+                parent_read_wall_ns=read_ns,
+                ws_publish_wall_ns=publish_ns,
+                request_id=str(frame.get("request_id") or ""),
+                turn_id=str(frame.get("turn_id") or frame.get("request_id") or ""),
+            )
+        except Exception:
+            logger.debug("dashboard phase sample not recorded", exc_info=True)
 
     def _wait_for_exit(self, proc: subprocess.Popen[str]) -> None:
         code = proc.wait()

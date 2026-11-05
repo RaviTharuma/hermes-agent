@@ -208,9 +208,12 @@ def _get_pty_active_session_files(app: FastAPI) -> dict[str, Path]:
 app = FastAPI(title="Hermes Agent", version=get_version_info().base_version, lifespan=app_lifespan)
 
 from hermes_cli.dashboard_auth.body_limit import AuthBodyLimitMiddleware
+from hermes_cli.observability.dashboard_phase_samples import install_status_phase_middleware
 
 # Register first (innermost): auth gates run before this, JSON parsing after it.
 app.add_middleware(AuthBodyLimitMiddleware)
+# Opt-in /api/status accept stamp for HERMES_DASHBOARD_PHASE_CSV (no-op when unset).
+install_status_phase_middleware(app)
 
 
 # Memory-provider OAuth connect routes live in the memory layer, not here.

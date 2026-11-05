@@ -92,6 +92,9 @@ class ComputeHost:
 
     def emit(self, frame: dict[str, Any]) -> None:
         frame.setdefault("host_ns", now_ns())
+        with contextlib.suppress(Exception):
+            from hermes_cli.observability.dashboard_phase_samples import maybe_stamp_emit_wall
+            maybe_stamp_emit_wall(frame)
         data = json.dumps(frame, separators=(",", ":"), ensure_ascii=False)
         with self._write_lock:
             print(data, file=self._stdout, flush=True)
@@ -103,6 +106,10 @@ class ComputeHost:
     def close(self) -> None:
         self._closed.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        # os._exit skips atexit — drain opt-in phase CSV before the hard exit.
+        with contextlib.suppress(Exception):
+            from hermes_cli.observability.dashboard_phase_samples import flush_phase_samples
+            flush_phase_samples(0.5)
         # Every caller hard-exits next (os._exit skips atexit): a foreground command still
         # running in its own process group would outlive the host.
         with contextlib.suppress(Exception):
@@ -151,6 +158,10 @@ class ComputeHost:
 
     def handle_frame(self, frame: dict[str, Any]) -> None:
         kind = str(frame.get("type") or "")
+        if kind == "turn.start":
+            with contextlib.suppress(Exception):
+                from hermes_cli.observability.dashboard_phase_samples import stamp_turn_start_for_phase
+                stamp_turn_start_for_phase(frame)
         handler = self._FRAME_HANDLERS.get(kind)
         if handler is None:
             self.emit({
@@ -175,6 +186,9 @@ class ComputeHost:
             self._turn_futures.pop(future, None)
 
     def _handle_turn_start(self, frame: dict[str, Any]) -> None:
+        with contextlib.suppress(Exception):
+            from hermes_cli.observability.dashboard_phase_samples import stamp_executor_submit_for_phase
+            stamp_executor_submit_for_phase(frame)
         future = self._executor.submit(self._run_real_turn, dict(frame))
         self._track_turn_future(future, str(frame.get("sid") or ""))
 
@@ -232,18 +246,28 @@ class ComputeHost:
     def _run_real_turn(self, frame: dict[str, Any]) -> None:
         sid = str(frame.get("sid") or "")
         request_id = str(frame.get("request_id") or uuid.uuid4().hex)
+        turn_id = str(frame.get("turn_id") or request_id)
+        phase = None
+        with contextlib.suppress(Exception):
+            from hermes_cli.observability.dashboard_phase_samples import begin_child_prestart_trace
+            phase = begin_child_prestart_trace(
+                frame, sid=sid, request_id=request_id, turn_id=turn_id)
         if not sid:
             self._reply("turn.error", sid, request_id, message="sid required")
             return
         try:
             from tui_gateway import server
             session = self._ensure_server_session(server, frame)
+            if phase is not None:
+                phase.mark("session_ready")
             # #101416: the parent already holds this session's active-session lease (claimed in
             # prompt.submit before routing here). Install the inert borrow BEFORE the turn runs, or
             # _admit_prompt_turn re-claims from this child pid and is fenced out by the parent's own
             # registry entry ("already has a live owner"). Unknown flag (parent predates the field):
             # no borrow, legacy self-claim path, unchanged behaviour.
             server._install_borrowed_lease(sid, session, frame)
+            if phase is not None:
+                phase.mark("lease_install")
             text = frame["text"] if "text" in frame else frame.get("prompt", "")
             inflight = frame["text"] if "text" in frame else frame.get("prompt")
             with session["history_lock"]:
@@ -259,6 +283,8 @@ class ComputeHost:
                 server._start_inflight_turn(session, inflight)
                 turn_started_at = time.time()
             self._reply("turn.started", sid, request_id, started_ns=now_ns())
+            if phase is not None:
+                phase.mark("inflight_arm")
             with contextlib.suppress(Exception):
                 server._ensure_session_db_row(session)
                 # #85303: the parent's prompt.submit reopened this row before dispatching here (or
@@ -268,15 +294,27 @@ class ComputeHost:
                 with server._session_db(session) as db:
                     if db is not None:
                         server._reopen_if_finalized(db, str(session.get("session_key") or ""))
+            if phase is not None:
+                phase.mark("persist_reopen")
             with contextlib.suppress(Exception):
                 import hermes_undo
                 hermes_undo.on_user_message_appended(session["session_key"])
+            if phase is not None:
+                phase.mark("undo_hook")
             with contextlib.suppress(Exception):
                 server._persist_branch_seed(session)
-            server._run_prompt_submit(
-                request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
-                display_metadata=(frame.get("display_metadata")
-                                  if isinstance(frame.get("display_metadata"), dict) else None))
+            if phase is not None:
+                phase.mark("branch_seed")
+                # Stash for _run_prompt_submit admit/message.start marks (same process).
+                session["_dashboard_phase_trace"] = phase
+            try:
+                server._run_prompt_submit(
+                    request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
+                    display_metadata=(frame.get("display_metadata")
+                                      if isinstance(frame.get("display_metadata"), dict) else None))
+            finally:
+                if isinstance(session, dict):
+                    session.pop("_dashboard_phase_trace", None)
             run_thread = session.get("_run_thread")
             if run_thread is not None and hasattr(run_thread, "join"):
                 while run_thread.is_alive():

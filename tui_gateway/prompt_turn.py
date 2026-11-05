@@ -1128,9 +1128,16 @@ def _run_prompt_submit(
     admitted = _admit_prompt_turn(
         sid, session, text, image_paths, queued_prompt_generation, display_kind, display_metadata,
         report_ownership_refusal=report_ownership_refusal)
+    phase = session.get("_dashboard_phase_trace")
     if admitted is None:
+        if phase is not None:
+            with contextlib.suppress(Exception):
+                phase.mark("admit_prompt", detail="refused")
         return False
     images, agent = admitted
+    if phase is not None:
+        with contextlib.suppress(Exception):
+            phase.mark("admit_prompt")
     from gateway.warning_notifications import diagnostic_turn_muted
     from agent.notification_presentation import notification_config_snapshot
     with _session_profile_runtime_scope(session):
@@ -1158,6 +1165,9 @@ def _run_prompt_submit(
     session[SESSION_KEY] = segments = TurnSegments()
     if not muted:
         _emit("message.start", sid)
+        if phase is not None:
+            with contextlib.suppress(Exception):
+                phase.mark("message_start_emit")
 
     def run_body():
         # RPC-dispatcher ContextVars do not follow onto this thread: rebind the transport

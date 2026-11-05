@@ -29,9 +29,15 @@ def _turn_isolation_enabled(cfg: dict | None = None) -> bool:
 def _session_uses_compute_host(session: dict, cfg: dict | None = None) -> bool:
     # Routes lazy sessions whose AIAgent was never built in-process; already-built
     # sessions keep the in-process path unless a prior isolated turn marked host ownership.
-    return _turn_isolation_enabled(cfg) and (
-        bool(session.get("_compute_host_active"))
-        or (session.get("agent") is None and session.get("agent_ready") is not None))
+    if not _turn_isolation_enabled(cfg):
+        return False
+    # AC-4 / phase harness: the synthetic seam must exercise the compute-host boundary even
+    # when session.create's 50ms agent prewarm already attached an in-process SyntheticHeavyAgent.
+    # Without this, concurrent certify lanes that barrier after create silently stay in-process.
+    if os.environ.get("HERMES_ISO_CERTIFY_SYNTH_TURN") == "1":
+        return True
+    return bool(session.get("_compute_host_active")) or (
+        session.get("agent") is None and session.get("agent_ready") is not None)
 
 
 def _get_compute_host_supervisor(cfg: dict | None = None):

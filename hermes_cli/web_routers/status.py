@@ -538,6 +538,25 @@ async def get_status(profile: Optional[str] = None,
     process-global skills-module attributes a concurrent request would cross-restore.
     """
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
+    phase = None
+    try:
+        from hermes_cli.observability.dashboard_phase_samples import RestStatusTrace, enabled
+
+        if enabled() and request is not None:
+            import uuid as _uuid
+
+            phase = RestStatusTrace(request_id=_uuid.uuid4().hex[:12])
+            accept_perf = getattr(request.state, "hermes_phase_accept_perf", None)
+            if accept_perf is not None:
+                phase.mark_absolute(
+                    "accept_to_handler",
+                    duration_ms=max(0.0, (time.perf_counter() - float(accept_perf)) * 1000.0),
+                    detail="middleware_accept_to_handler",
+                )
+            else:
+                phase.mark("accept_to_handler", detail="no_middleware_accept_stamp")
+    except Exception:  # health: allow BLE001 -- REST phase stamps must never fail /api/status
+        phase = None
     signed_out = await _webapp_caller_signed_out(request)
     status_scope = None
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
@@ -550,7 +569,12 @@ async def get_status(profile: Optional[str] = None,
 
     try:
         local = await run_in_threadpool(_status_local_reads)
+        if phase is not None:
+            # Same REST segment name as pre-_status_local_reads (config/version disk reads).
+            phase.mark("config_version")
         gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
+        if phase is not None:
+            phase.mark("gateway")
         gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
 
         # Topology (cached, TTL 10s) is fetched before the platform rollup so per-profile
@@ -560,8 +584,12 @@ async def get_status(profile: Optional[str] = None,
         if not requested_profile:
             gateway["gateway_platforms"] = _merge_profile_gateway_platforms(
                 gateway["gateway_platforms"], topology.get("profile_platforms") or {})
+        if phase is not None:
+            phase.mark("topology")
 
         active_sessions = await _status_active_sessions()
+        if phase is not None:
+            phase.mark("active_sessions")
 
         # Busy/drainable (NAS lifecycle-safety gate) derive from the persisted in-flight turn
         # count + liveness via gateway.status. Liveness keys off gateway_running, NEVER
@@ -603,12 +631,18 @@ async def get_status(profile: Optional[str] = None,
         # Advisory only. Expose no paths or process identities on this public probe.
         from hermes_cli.shared_profile_warning import shared_profile_warning
         status["shared_profile_warning"] = bool(await run_in_threadpool(shared_profile_warning))
+        if phase is not None:
+            phase.mark("auth_and_body")
 
         components = await _component_health(gateway)
         status["components"] = components
         status["overall"] = ("ok" if all(item.get("status") == "ok" for item in components.values())
                              else "degraded")
+        if phase is not None:
+            phase.mark("components")
         await _advisory_pressure(status, profile_dir if profile_dir else get_hermes_home())
+        if phase is not None:
+            phase.mark("advisory_pressure")
 
         # Profile NAMES and ``gateway_mode`` are low-sensitivity product surface (Hermes Cloud
         # renders the profile list over a gated bind) so they survive the auth gate; the
@@ -626,6 +660,8 @@ async def get_status(profile: Optional[str] = None,
                 "hermes_home": str(get_hermes_home()), "config_path": str(get_config_path()),
                 "env_path": str(get_env_path()), "gateway_pid": gateway["gateway_pid"],
                 "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
+        if phase is not None:
+            phase.mark("finalize")
 
         if signed_out:
             return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}

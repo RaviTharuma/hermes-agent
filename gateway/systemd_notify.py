@@ -81,8 +81,9 @@ class SystemdWatchdog:
         return self.enabled and notify(f"READY=1\nSTATUS={safe_status}")
 
     def record_tick(self, *, scheduled_at: float, now: float) -> bool:
-        """Feed systemd only when the event loop woke within its lag budget."""
-        if not self.enabled or self._stopping or self._unhealthy:
+        """Feed systemd only when the event loop woke within its lag budget. A late wake-up is not latched:
+        the next timely one feeds again, so a loop that recovers before systemd's deadline is not killed."""
+        if not self.enabled or self._stopping:
             return False
         try:
             lag = float(now) - float(scheduled_at)
@@ -92,7 +93,8 @@ class SystemdWatchdog:
             self._unhealthy = True
             notify("STATUS=watchdog unhealthy: event loop progress is late")
             return False
-        notify("WATCHDOG=1")
+        notify("WATCHDOG=1\nSTATUS=Hermes Gateway running" if self._unhealthy else "WATCHDOG=1")
+        self._unhealthy = False
         return True
 
     async def _run(self) -> None:
@@ -102,11 +104,12 @@ class SystemdWatchdog:
         loop = asyncio.get_running_loop()
         scheduled_at = loop.time() + cadence
         with contextlib.suppress(asyncio.CancelledError):
-            while not self._stopping and not self._unhealthy:
+            while not self._stopping:
                 await asyncio.sleep(max(0.0, scheduled_at - loop.time()))
                 now = loop.time()
                 if not self.record_tick(scheduled_at=scheduled_at, now=now):
-                    return
+                    scheduled_at = now  # systemd's deadline keeps running: the next loop turn decides
+                    continue
                 scheduled_at += cadence
                 if scheduled_at < now:
                     scheduled_at = now + cadence

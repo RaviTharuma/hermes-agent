@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,3 +80,46 @@ async def test_watchdog_sends_ready_heartbeat_and_stopping(monkeypatch):
     assert watchdog.unhealthy is False
 
 
+
+
+async def _feed_times(monkeypatch, *, deadline: float, stalls: list[float]) -> list[float]:
+    """Run the watchdog for five deadlines on a controlled clock; wake-up N comes ``stalls[N]`` seconds late."""
+    import gateway.systemd_notify as notify_mod
+
+    now = 0.0
+    fed_at: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        now += delay + (stalls.pop(0) if stalls else 0.0)
+        if now > 5 * deadline:
+            raise asyncio.CancelledError
+
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(
+        notify_mod, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep, "get_running_loop": lambda: clock})
+    )
+    monkeypatch.setattr(notify_mod, "notify", lambda message: "WATCHDOG=1" in message and fed_at.append(now))
+    monkeypatch.setenv("NOTIFY_SOCKET", "/tmp/hermes-test-notify")
+    monkeypatch.setenv("WATCHDOG_USEC", str(int(deadline * 1e6)))
+    watchdog = notify_mod.SystemdWatchdog()
+    assert watchdog.start() is True
+    await watchdog.task
+    return fed_at
+
+
+@pytest.mark.asyncio
+async def test_stall_shorter_than_the_deadline_keeps_the_service_alive(monkeypatch):
+    """systemd aborts when two heartbeats are more than WATCHDOG_USEC apart. A loop that stalled once and
+    recovered in time must be fed again, as systemd would otherwise kill a healthy process."""
+    deadline = 100.0
+
+    fed_at = await _feed_times(monkeypatch, deadline=deadline, stalls=[0.0, 49.0])
+
+    gaps = [later - earlier for earlier, later in zip([0.0, *fed_at], [*fed_at, 5 * deadline])]
+    assert max(gaps) < deadline, gaps
+
+
+@pytest.mark.asyncio
+async def test_loop_that_stays_late_is_never_fed(monkeypatch):
+    assert await _feed_times(monkeypatch, deadline=100.0, stalls=[30.0] * 50) == []

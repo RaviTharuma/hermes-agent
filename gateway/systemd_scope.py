@@ -138,17 +138,23 @@ def _worker_memory_max_bytes() -> int:
     return min([*(candidates or [_DEFAULT_WORKER_MEMORY_MAX_BYTES]), *_memory_overrides()])
 
 
+# Without its own limit a scope inherits the user manager's DefaultTasksMax (15% of the host's
+# tasks, tens of thousands), so a foreground command that forks without end takes the host's memory first.
+_FOREGROUND_TASKS_MAX = 4096
+
+
 def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
-    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
+    ``memory_max=False`` (foreground commands) keeps the separate cgroup without a memory cap,
+    so a big build is not OOM-killed, and limits its tasks instead."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    limit = f"MemoryMax={_worker_memory_max_bytes()}" if memory_max else f"TasksMax={_FOREGROUND_TASKS_MAX}"
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
-        "--property", "MemoryAccounting=yes", *limit,
+        "--property", "MemoryAccounting=yes", "--property", limit,
         "--", *argv,
     ]
 

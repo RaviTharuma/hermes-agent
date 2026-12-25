@@ -106,6 +106,8 @@ def test_gateway_command_is_wrapped_recorded_and_given_the_bus_env(monkeypatch, 
     assert "MemoryAccounting=yes" in properties
     # Own cgroup, but no background-worker cap: a big foreground build must not be OOM-killed.
     assert not any(p.startswith("MemoryMax=") for p in properties)
+    # A command that forks without end must hit its own task limit, not the host's.
+    assert [p for p in properties if p.startswith("TasksMax=")] == ["TasksMax=4096"]
     # `--unit` takes the bare name; the recorded unit is what a kill path stops.
     assert proc._hermes_scope_unit == f"{argv[argv.index('--unit') + 1]}.scope"
     # The availability probe derives the user-bus variables, so the spawn must carry them
@@ -220,6 +222,20 @@ def test_real_systemd_foreground_command_has_its_own_cgroup(real_systemd_gateway
                if line.count(":") >= 2 and line.split(":", 1)[0].isdigit()]
     assert any(path.endswith("/" + unit) for path in cgroups), result
     assert unit not in Path("/proc/self/cgroup").read_text(encoding="utf-8")
+
+
+def test_real_systemd_foreground_command_cannot_fork_past_its_task_limit(real_systemd_gateway, monkeypatch):
+    env, _spawned = real_systemd_gateway
+    read_limits = 'd=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup); cat "$d/pids.max" "$d/memory.max"'
+    result = env.execute(read_limits, timeout=15)
+    if "No such file" in result["output"]:
+        pytest.skip("the user manager has no pids or memory controller on this host")
+    assert result["output"].split() == ["4096", "max"], result
+
+    # The limit stops the forks: lowered so the proof itself stays cheap.
+    monkeypatch.setattr(systemd_scope, "_FOREGROUND_TASKS_MAX", 32)
+    result = env.execute("for i in $(seq 60); do sleep 5 & done; wait", timeout=30)
+    assert "Resource temporarily unavailable" in result["output"], result
 
 
 @pytest.mark.parametrize("real_systemd_gateway", [{"init_session": True}], indirect=True)
